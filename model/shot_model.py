@@ -2,25 +2,16 @@ import logging
 import json
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
-from scipy.fft import fftshift
 import scipy.constants as cst
 import rpspy
-
-# Try to load from spectrofast for faster spectrogram computation; fall back to scipy if not available
-try:
-    from spectrofast import spectrogram as fast_spectrogram
-    def spectrogram(args, **kwargs):
-        return fast_spectrogram(args, **kwargs, planner="estimate", use_wisdom=False)
-except ImportError:
-    from scipy.signal import spectrogram
 
 from constants import (
     BANDS, SIDES,
     DEFAULT_LINEARIZATION_SWEEP,
-    PROFILE_INVERSION_RESOLUTION,
     DEFAULT_START_TIME, DEFAULT_END_TIME, DEFAULT_TIMESTEP, 
     DEFAULT_CUSTOM_DENSITY_CUTOFF, DEFAULT_DENSITY_CUTOFF, DEFAULT_CUSTOM_DENSITY_CUTOFF_MULTIPLIER
 )
+from model.shot_inspection import ShotInspection
 from model.state import (
     SpectrogramParams, FilterRange, FrequencyExclusion, SpectrogramMask,
     InitValues, InitFileData, BeatFrequencyData,
@@ -30,6 +21,9 @@ from model.state import (
 from utils.helpers import cached_get_auto_linearization_from_shares, r_to_rho
 
 logger = logging.getLogger(__name__)
+
+# Names of the bands recorded as I/Q signals, from the definition in rpspy
+COMPLEX_BANDS = frozenset(b.name for b in rpspy.MAX_BANDS if b.dtype == 'complex')
 
 
 class ShotModel:
@@ -41,11 +35,23 @@ class ShotModel:
         self.file_path = ''
         self.time_stamps = None
 
+        # Linearization: the shot whose tables are used for every band. The shot itself, unless the user
+        # chose another because its own tables lack entries for a band.
+        self.linearization_reference_shot = 0
+
+        # Bands: a list of rpspy.BandSignal (name, side, dtype). The raw signals that the shot has, and
+        # the ones among them that are processed (they have linearization entries, and were not left out
+        # by the user). The per-detector state below exists for every band the diagnostic can have, but
+        # only the used ones are read and processed.
+        self.raw_bands = []
+        self.used_bands = []
+
         # Per-detector state: Dict[side][band]
         self.spect_params = {
             side: {
                 band: SpectrogramParams(
-                    subtract_dispersion=True if band == 'V' else False
+                    # The dispersion is subtracted by default on the I/Q bands (V and W)
+                    subtract_dispersion=band in COMPLEX_BANDS
                 ) for band in BANDS
             } for side in SIDES
         }
@@ -78,6 +84,7 @@ class ShotModel:
         self.current_sweep = CurrentSweepData()
         self.current_fft = CurrentFFTData()
         self.current_display = CurrentDisplayData()
+        self.current_band = None  # rpspy.Band of the current detector, see compute_band_burst
 
         # Aggregated delay data
         self.aggregated_hfs = AggregatedDelayData()
@@ -105,26 +112,98 @@ class ShotModel:
 
     # --- Shot loading ---
 
-    def load_shot_from_path(self, file_path):
-        """Load shot from file path. Raises FileNotFoundError/ValueError on failure."""
-        from utils.helpers import get_shot_from_path
-        shot = get_shot_from_path(file_path)
-        rpspy.get_timestamps(shot, file_path)
-        self.shot = shot
-        self.file_path = file_path
+    def load_shot_from_path(self, file_path, linearization_shot=None):
+        """Load shot from file path, with all the bands that can be processed.
 
-    def load_shot_from_number(self, shot):
-        """Load shot by number. Raises FileNotFoundError on failure."""
+        Raises FileNotFoundError/ValueError on failure. See `inspect_shot` and `load_shot`
+        to choose the bands.
+        """
+        from utils.helpers import get_shot_from_path
+        self.load_shot(self.inspect_shot(get_shot_from_path(file_path), file_path, linearization_shot))
+
+    def load_shot_from_number(self, shot, linearization_shot=None):
+        """Load shot by number, with all the bands that can be processed. Raises FileNotFoundError on failure."""
         from utils.helpers import get_path_from_shot
-        file_path = get_path_from_shot(shot)
+        self.load_shot(self.inspect_shot(shot, get_path_from_shot(shot), linearization_shot))
+
+    def inspect_shot(self, shot, file_path, linearization_shot=None):
+        """What a shot has: raw signals, and the entries of each band in the linearization tables.
+
+        Does not change the model. The tables are those of `linearization_shot`, which defaults to `shot`
+        itself. Tables that cannot be read do not raise: they are reported by the inspection (a band
+        cannot be processed without them).
+
+        Raises:
+            FileNotFoundError: if the folder has no timestamps, or none of the bands.
+        """
         rpspy.get_timestamps(shot, file_path)
-        self.shot = shot
-        self.file_path = file_path
+        raw_bands = rpspy.get_available_bands(shot, file_path)
+        if not raw_bands:
+            raise FileNotFoundError(f"Shot {shot} has no band signals in {file_path}")
+
+        linearization_shot = shot if linearization_shot is None else int(linearization_shot)
+        try:
+            table_entries, table_error = rpspy.get_linearization_table_entries(linearization_shot), None
+        except FileNotFoundError as e:
+            table_entries, table_error = {}, str(e)
+        return ShotInspection(shot, file_path, linearization_shot, list(raw_bands), table_entries, table_error)
+
+    def load_shot(self, inspection, selected=None):
+        """Make the inspected shot the loaded one, processing the `selected` bands.
+
+        Parameters:
+            inspection: ShotInspection from `inspect_shot`.
+            selected: set of (band name, side), or None for all the bands that can be processed.
+                The ones that cannot (no raw signal, no linearization entries) are ignored.
+
+        Raises:
+            ValueError: if no band is left to process. Nothing changes if it raises.
+        """
+        usable = inspection.usable_bands()
+        used_bands = usable if selected is None else [b for b in usable if (b.name, b.side) in selected]
+        if not used_bands:
+            if not usable:
+                raise ValueError(
+                    f"No band of shot {inspection.shot} can be processed: none has entries in the "
+                    f"linearization tables of shot {inspection.linearization_shot}.")
+            raise ValueError("No band is selected.")
+
+        self.shot = inspection.shot
+        self.file_path = inspection.file_path
+        self.linearization_reference_shot = inspection.linearization_shot
+        self.raw_bands = list(inspection.raw_bands)
+        self.used_bands = used_bands
+
+        # What was computed for the previous shot must not be taken for this one's
+        # (a band that the previous shot had and this one does not)
+        self.beat_frequencies = {side: {band: BeatFrequencyData() for band in BANDS} for side in SIDES}
+        self.background_spectrograms = {side: {band: None for band in BANDS} for side in SIDES}
+
+    def linearization_shotfile_dir(self):
+        """Folder of the shot of the linearization, when it is not the shot itself: left to rpspy to find."""
+        return self.file_path if self.linearization_reference_shot == self.shot else None
+
+    # --- Bands in use ---
+
+    @property
+    def used_band_names(self):
+        """Names of the bands that are processed on any side, in the order of BANDS."""
+        return [name for name in BANDS if any(b.name == name for b in self.used_bands)]
+
+    def bands_on_side(self, side):
+        """Names of the bands that are processed on `side`, in the order of BANDS."""
+        return [name for name in BANDS if any(b.name == name and b.side == side for b in self.used_bands)]
+
+    @property
+    def used_sides(self):
+        """Sides that have at least one band that is processed, in the order of SIDES."""
+        return [side for side in SIDES if self.bands_on_side(side)]
 
     def post_load_init(self):
         """Run after successful shot load: backgrounds, limiters, timestamps."""
         self.sampling_frequency = rpspy.get_sampling_frequency(self.shot, self.file_path)
         self.time_stamps = rpspy.get_timestamps(self.shot, self.file_path)
+        self.prewarm_shot_wide_data()
         self.compute_all_backgrounds()
         self._init_default_limiters()
 
@@ -200,29 +279,46 @@ class ShotModel:
             return self.inner_limiter
         return self.outer_limiter
 
-    # --- Sweep computation ---
+    # --- Processing ---
+    #
+    # Everything below calls the same rpspy functions that rpspy.full_profile_reconstruction
+    # runs, on the same settings, for a single instant. Do not reimplement a processing step
+    # here: the preview would silently stop matching the reconstruction.
 
-    def prewarm_linearization_cache(self, sweep):
-        """Pre-warm the linearization cache for all 4 bands in parallel.
+    @staticmethod
+    def signal_type(band, side):
+        return rpspy.get_band_dtype(band, side)
 
-        Each rpspy.get_linearization call takes ~80ms on cache miss.
-        Running 4 bands sequentially = ~320ms; in parallel = ~80ms.
+    def _background_burst_size(self, sp):
+        """Burst size of the background, which defaults to the burst size of the signal."""
+        return sp.background_burst_size if sp.background_burst_size is not None else self.detector.burst_size
+
+    def _current_time(self):
+        """Time of the sweep being looked at, as the single instant rpspy processes."""
+        return np.array([self.time_stamps[self.detector.sweep]])
+
+    def prewarm_shot_wide_data(self):
+        """Read, in parallel, what rpspy needs from the whole shot and caches.
+
+        The probing-frequency axis of each band comes from the linearization tables of the
+        whole shot, and the noise filter of the HFS profile from the whole Q-HFS signal. The
+        first request of each takes a while, which is better spent at load than at the first plot.
         """
         futures = [
-            self._executor.submit(
-                cached_get_auto_linearization_from_shares,
-                self.shot, band, sweep,
-            )
-            for band in BANDS
+            self._executor.submit(rpspy.get_common_frequency_axis, self.linearization_reference_shot, band)
+            for band in self.used_band_names
         ]
+        futures.append(self._executor.submit(rpspy.get_qhfs_signal_deviation, self.shot, self.file_path))
         for f in futures:
             f.result()
+
+    # --- Sweep computation ---
 
     def compute_sweep(self):
         """Compute linearized sweep data for current detector."""
         import time as _time
         d = self.detector
-        signal_type = 'complex' if d.band == 'V' else 'real'
+        signal_type = self.signal_type(d.band, d.side)
 
         _t0 = _time.perf_counter()
         data = rpspy.get_band_signal(
@@ -231,10 +327,10 @@ class ShotModel:
         data -= 2**11 if signal_type == 'real' else (2**11 + 1j * 2**11)
         _t1 = _time.perf_counter()
 
-        x_data = cached_get_auto_linearization_from_shares(self.shot, d.band, d.sweep)
+        table = cached_get_auto_linearization_from_shares(self.linearization_reference_shot, d.band, d.sweep)
         _t2 = _time.perf_counter()
 
-        x_data, data = rpspy.linearize(x_data, data)
+        x_data, data = rpspy.linearize(table, data, new_x=rpspy.get_common_frequency_axis(self.linearization_reference_shot, d.band))
         _t3 = _time.perf_counter()
 
         logger.info(
@@ -250,132 +346,97 @@ class ShotModel:
 
     # --- Spectrogram computation ---
 
-    def compute_spectrogram(self, band, side, nperseg, noverlap, nfft, sweep, burst_size, subtract_dispersion, coherent_background=None):
-        """Calculate spectrogram for a given band and side.
+    def compute_band_burst(self, band, side, sweep, burst_size, sp):
+        """Burst-averaged spectrogram of a band and side around `sweep`.
 
-        Args:
-            coherent_background: SpectrogramParams whose background_method is removed
-                from the raw sweeps before the spectrogram, or None for no removal.
+        If `sp` selects a coherent background method, the background is removed from the
+        linearized sweeps before the spectrogram, as in the reconstruction.
 
         Returns:
-            tuple: (f, fs, f_beat, t, f_probe, Sxx)
+            rpspy.Band: with `burst_spectrogram` of shape (1, n_beat, n_probe), the axes
+            `x` (probing frequency) and `y` (beat frequency), `frequency` (linearized sweep axis),
+            `sweep_rate`, `dispersion` and `tau_offset`.
         """
-        signal_type = 'complex' if band == 'V' else 'real'
-        offset = (2**11 + 1j * 2**11) if band == 'V' else 2**11
-
-        burst = rpspy.get_band_signal(
-            self.shot, self.file_path, band, side, signal_type, sweep - burst_size // 2, burst_size
+        all_sweeps, burst_mode = rpspy.burst_windows(sweep, burst_size)
+        preprocess = None
+        if sp.subtracts_coherent_background:
+            preprocess = self._coherent_background_preprocess(band, side, all_sweeps, sp)
+        return rpspy.band_burst_spectrogram(
+            self.shot, band, side, self.signal_type(band, side), all_sweeps, burst_mode,
+            subtract_dispersion=bool(sp.subtract_dispersion),
+            nperseg=sp.nperseg, noverlap=sp.noverlap, nfft=sp.nfft,
+            shotfile_dir=self.file_path, shot_linearization=self.linearization_reference_shot,
+            linearization_shotfile_dir=self.linearization_shotfile_dir(),
+            preprocess=preprocess,
         )
 
-        f_table = cached_get_auto_linearization_from_shares(self.shot, band, sweep)
+    def _coherent_background_preprocess(self, band, side, all_sweeps, sp):
+        """`preprocess` for rpspy.band_burst_spectrogram that removes a coherent background.
 
-        f, linearized_burst = rpspy.linearize(f_table, burst)
+        Mirrors rpspy.batch_processing: other sweeps are read and linearized, each with its own
+        table, onto the band's common frequency axis, then the background is removed from the
+        linearized sweeps of the burst.
+        """
+        signal_type = self.signal_type(band, side)
 
-        fs = self.sampling_frequency
-
-        linearized_burst -= offset
-
-        if coherent_background is not None:
-            # Other sweeps are linearized with this sweep's table, like the burst itself
+        def preprocess(signal, frequency_linear):
             def load_range(start, count):
                 raw = rpspy.get_band_signal(self.shot, self.file_path, band, side, signal_type, start, count)
-                return rpspy.linearize(f_table, raw, new_x=f)[1] - offset
+                raw_frequency = rpspy.get_linearization(
+                    self.linearization_reference_shot, np.arange(start, start + count), band,
+                    shotfile_dir=self.linearization_shotfile_dir(), use_lookup_table=True,
+                )
+                _, lin = rpspy.linearize(raw_frequency, raw, new_x=frequency_linear)
+                return lin - (2**11 + 1j * 2**11 if np.iscomplexobj(lin) else 2**11)
 
-            bg = coherent_background
-            linearized_burst = rpspy.remove_background(
-                linearized_burst, np.arange(sweep - burst_size // 2, sweep - burst_size // 2 + burst_size),
-                bg.background_method, load_range, len(self.time_stamps),
-                reference_sweep=bg.background_sweep, reference_burst_size=bg.background_burst_size,
-                window=bg.background_window, n_components=bg.background_svd_components,
+            return rpspy.remove_background(
+                signal, all_sweeps, sp.background_method, load_range, len(self.time_stamps),
+                reference_sweep=sp.background_sweep, reference_burst_size=self._background_burst_size(sp),
+                window=sp.background_window, n_components=sp.background_svd_components,
             )
 
-        if subtract_dispersion is True:
-            df_dt = (f[-1] - f[0]) / ((len(f) - 1) * (1 / fs))
-            correction = rpspy.get_dispersion_phase(self.shot, band, side, f[0], df_dt, np.arange(len(f)) / fs)
-            corrected_burst = linearized_burst * correction
-        else:
-            corrected_burst = linearized_burst
+        return preprocess
 
-        two_sided = np.iscomplexobj(corrected_burst)
+    def compute_group_delay(self, band_data, band, side, spectrogram, copy):
+        """Group delay of one band and side at the current sweep.
 
-        f_beat, t, Sxx = spectrogram(
-            corrected_burst,
-            fs=fs,
-            nperseg=nperseg,
-            noverlap=noverlap,
-            nfft=nfft,
-            return_onesided=not two_sided,
-            detrend=False,
-            window='boxcar',
+        Args:
+            band_data: rpspy.Band from compute_band_burst.
+            spectrogram: (1, n_beat, n_probe) spectrogram, already background-subtracted if desired.
+            copy: Leave `spectrogram` untouched.
+
+        Returns:
+            tuple: (group delay, beat frequency), each of shape (1, n_probe).
+        """
+        filt = self.filters[side][band]
+        masks = [m.to_rpspy() for m in self.spectrogram_masks[side][band] if m.enabled]
+        return rpspy.find_group_delay(
+            spectrogram, band_data, filt.low, filt.high,
+            masks=masks, times=self._current_time(), copy=copy,
         )
 
-        f_probe = np.interp(t, np.arange(len(f)) / fs, f)
+    def _spectrogram_for_group_delay(self, band_data, band, side):
+        """The spectrogram the group delay is found on: background-subtracted if enabled.
 
-        if two_sided:
-            f_beat = fftshift(f_beat)
-            Sxx = fftshift(Sxx, axes=-2)
-
-        # Average across burst
-        Sxx = np.average(Sxx, axis=0)
-
-        return f, fs, f_beat, t, f_probe, Sxx
+        Only the spectrogram method subtracts here; coherent methods were already applied
+        to the sweeps in compute_band_burst.
+        """
+        if self.spect_params[side][band].subtracts_spectrogram_background:
+            return rpspy.subtract_background(band_data.burst_spectrogram, self.background_spectrograms[side][band])
+        return band_data.burst_spectrogram
 
     def compute_current_fft(self):
-        """Compute full FFT pipeline for current detector selection."""
+        """Compute the spectrogram for current detector selection."""
         d = self.detector
         sp = self.spect_params[d.side][d.band]
-        f, fs, f_beat, t, f_probe, Sxx = self.compute_spectrogram(
-            d.band, d.side, sp.nperseg, sp.noverlap, sp.nfft,
-            d.sweep, d.burst_size, sp.subtract_dispersion,
-            coherent_background=sp if sp.subtracts_coherent_background else None,
-        )
+        band_data = self.compute_band_burst(d.band, d.side, d.sweep, d.burst_size, sp)
+        self.current_band = band_data
         self.current_fft = CurrentFFTData(
-            f=f, fs=fs, f_beat=f_beat, t=t, f_probe=f_probe, unfiltered_Sxx=Sxx,
+            f=band_data.frequency, fs=band_data.sampling_frequency, f_beat=band_data.y,
+            f_probe=band_data.x, unfiltered_Sxx=band_data.burst_spectrogram[0],
         )
-
-    # --- Dispersion ---
-
-    def compute_dispersion(self, band, side, f_probe, t, subtract):
-        """Compute dispersion for the selected band and side."""
-        if subtract is True:
-            return np.zeros(len(f_probe))
-        else:
-            k = (f_probe[-1] - f_probe[0]) / (t[-1] - t[0])
-            return k * rpspy.aug_tgcorr2(band, side, f_probe * 1e-9, self.shot)
 
     # --- Beat frequency ---
-
-    def compute_beatf(self, band, side, Sxx, y_dis, f_beat, fs, f_probe):
-        """Compute beat frequency from spectrogram data."""
-        filt = self.filters[side][band]
-
-        Sxx[np.broadcast_to(f_beat[:, None], Sxx.shape) <= y_dis + filt.low] = Sxx.min()
-        Sxx[np.broadcast_to(f_beat[:, None], Sxx.shape) >= y_dis + filt.high] = Sxx.min()
-
-        sxx_min = Sxx.min()
-
-        # FrequencyExclusion is intentionally NOT applied here: blanking a whole
-        # f_beat column makes the quadratic peak fit return NaN. Those points are
-        # dropped from the final curve in compute_aggregated_delays instead.
-
-        # SpectrogramMask (per band/side, 2D box, gated by the current sweep timestamp)
-        ts = self.time_stamps[self.detector.sweep]
-        for mask in self.spectrogram_masks[side][band]:
-            if not mask.enabled or not (mask.t_min <= ts <= mask.t_max):
-                continue
-            cols = (f_probe >= mask.f_prob_min) & (f_probe <= mask.f_prob_max)
-            rows = (f_beat >= mask.f_beat_min) & (f_beat <= mask.f_beat_max)
-            if cols.any() and rows.any():
-                Sxx[np.ix_(rows, cols)] = sxx_min
-
-        y_max, _ = rpspy.column_wise_max_with_quadratic_interpolation(Sxx)
-        y_max *= abs(f_beat[1] - f_beat[0])
-
-        # For two-sided (fftshifted) spectrograms, f_beat[0] = -fs/2; shift index→frequency.
-        if f_beat[0] < 0:
-            y_max += f_beat[0]
-
-        return y_max
 
     def compute_one_beatf(self, band, side):
         """Update beat freq data for one band/side."""
@@ -383,11 +444,9 @@ class ShotModel:
         if side == d.side and band == d.band:
             fft = self.current_fft
             disp = self.current_display
-            df_dt = (fft.f[-1] - fft.f[0]) / ((len(fft.f) - 1) * (1 / fft.fs))
-            y_beat_time = (disp.y_beatf - disp.y_dis) / df_dt
             self.beat_frequencies[side][band] = BeatFrequencyData(
                 f_probe=fft.f_probe, y_beatf=disp.y_beatf,
-                y_beat_time=y_beat_time, df_dt=df_dt,
+                y_beat_time=disp.y_beat_time, df_dt=disp.df_dt,
             )
         else:
             self.beat_frequencies[side][band] = self._compute_one_beatf_result(band, side)
@@ -396,46 +455,28 @@ class ShotModel:
         """Compute beat freq for one non-current band/side. Returns result (thread-safe)."""
         d = self.detector
         sp = self.spect_params[side][band]
-        f, fs, f_beat, t, f_probe, Sxx = self.compute_spectrogram(
-            band, side, sp.nperseg, sp.noverlap, sp.nfft,
-            d.sweep, d.burst_size, sp.subtract_dispersion,
-            coherent_background=sp if sp.subtracts_coherent_background else None,
-        )
-
-        if sp.subtracts_spectrogram_background:
-            Sxx = self.background_subtract(Sxx, band, side)
-
-        y_dis = self.compute_dispersion(band, side, f_probe, t, sp.subtract_dispersion)
-        y_beatf = self.compute_beatf(band, side, Sxx, y_dis, f_beat, fs, f_probe)
-
-        df_dt = (f[-1] - f[0]) / ((len(f) - 1) * (1 / fs))
-        y_beat_time = (y_beatf - y_dis) / df_dt
+        band_data = self.compute_band_burst(band, side, d.sweep, d.burst_size, sp)
+        spectrogram = self._spectrogram_for_group_delay(band_data, band, side)
+        tau, beat_frequency = self.compute_group_delay(band_data, band, side, spectrogram, copy=False)
 
         return BeatFrequencyData(
-            f_probe=f_probe, y_beatf=y_beatf,
-            y_beat_time=y_beat_time, df_dt=df_dt,
+            f_probe=band_data.x, y_beatf=beat_frequency[0],
+            y_beat_time=tau[0], df_dt=band_data.sweep_rate,
         )
 
     def compute_all_beatf(self):
-        """Update beat frequencies for all 8 detectors in parallel."""
+        """Update beat frequencies for all the detectors of the shot in parallel."""
         import time as _time
         _t_start = _time.perf_counter()
         d = self.detector
 
         # Current detector — instant, uses cached FFT/display data
-        fft = self.current_fft
-        disp = self.current_display
-        df_dt = (fft.f[-1] - fft.f[0]) / ((len(fft.f) - 1) * (1 / fft.fs))
-        y_beat_time = (disp.y_beatf - disp.y_dis) / df_dt
-        self.beat_frequencies[d.side][d.band] = BeatFrequencyData(
-            f_probe=fft.f_probe, y_beatf=disp.y_beatf,
-            y_beat_time=y_beat_time, df_dt=df_dt,
-        )
+        self.compute_one_beatf(d.band, d.side)
 
-        # Remaining 7 detectors — run in parallel
+        # Remaining detectors — run in parallel
         others = [
-            (band, side) for side in SIDES for band in BANDS
-            if not (side == d.side and band == d.band)
+            (b.name, b.side) for b in self.used_bands
+            if not (b.side == d.side and b.name == d.band)
         ]
 
         futures = {
@@ -447,159 +488,153 @@ class ShotModel:
             self.beat_frequencies[side][band] = future.result()
 
         _t_end = _time.perf_counter()
-        logger.info("  all_beatf: %.1fms (7 detectors parallel)", (_t_end - _t_start) * 1000)
+        logger.info("  all_beatf: %.1fms (%d detectors parallel)", (_t_end - _t_start) * 1000, len(others))
 
     # --- Background ---
 
     def compute_background(self, band, side):
         """Calculate and store background spectrogram."""
         sp = self.spect_params[side][band]
-        burst_size = sp.background_burst_size
-
-        # Clamp background sweep to valid range so the burst window
-        # [sweep - burst_size//2, sweep + burst_size//2] stays within the data.
-        half = burst_size // 2
-        n_sweeps = len(self.time_stamps)
-        lower = half
-        upper = max(lower, n_sweeps - half - 1)
-        sweep = int(np.clip(sp.background_sweep, lower, upper))
-
-        _, _, _, _, _, Sxx = self.compute_spectrogram(
-            band, side, sp.nperseg, sp.noverlap, sp.nfft,
-            sweep, burst_size, sp.subtract_dispersion,
+        self.background_spectrograms[side][band] = rpspy.background_spectrogram(
+            self.shot, band, side, self.signal_type(band, side),
+            sp.background_sweep, self._background_burst_size(sp),
+            subtract_dispersion=bool(sp.subtract_dispersion),
+            nperseg=sp.nperseg, noverlap=sp.noverlap, nfft=sp.nfft,
+            shotfile_dir=self.file_path, shot_linearization=self.linearization_reference_shot,
+            linearization_shotfile_dir=self.linearization_shotfile_dir(),
+            n_sweeps=len(self.time_stamps),
         )
-        self.background_spectrograms[side][band] = Sxx
 
     def compute_all_backgrounds(self):
-        """Calculate backgrounds for all band/side combinations."""
-        for side in SIDES:
-            for band in BANDS:
-                self.compute_background(band, side)
-
-    def background_subtract(self, Sxx, band, side):
-        """Subtract background from spectrogram."""
-        return np.clip(
-            Sxx - self.background_spectrograms[side][band],
-            a_min=np.min(Sxx),
-            a_max=np.inf,
-        )
-
-    # --- Aggregated delays ---
-
-    def compute_aggregated_delays(self, timestamp):
-        """Build aggregated delay arrays for HFS and LFS, applying exclusions."""
-        for agg_data, side, gd_at_zero in [
-            (self.aggregated_hfs, 'HFS', self.hfs_gd_at_zero_fp),
-            (self.aggregated_lfs, 'LFS', self.lfs_gd_at_zero_fp),
-        ]:
-            all_f_probe = np.concatenate((
-                [0],
-                self.beat_frequencies[side]['K'].f_probe,
-                self.beat_frequencies[side]['Ka'].f_probe,
-                self.beat_frequencies[side]['Q'].f_probe,
-                self.beat_frequencies[side]['V'].f_probe,
-            ))
-            all_beat_time = np.concatenate((
-                [gd_at_zero],
-                self.beat_frequencies[side]['K'].y_beat_time,
-                self.beat_frequencies[side]['Ka'].y_beat_time,
-                self.beat_frequencies[side]['Q'].y_beat_time,
-                self.beat_frequencies[side]['V'].y_beat_time,
-            ))
-
-            # Remove NaNs
-            nan_mask = np.isnan(all_beat_time)
-            all_beat_time = all_beat_time[~nan_mask]
-            all_f_probe = all_f_probe[~nan_mask]
-
-            # Apply FrequencyExclusions: drop these f_probe points from the final
-            # curve. SpectrogramMasks are handled upstream by blanking the
-            # spectrogram in compute_beatf, so they are not dropped here.
-            for excl in self.frequency_exclusions[side]:
-                if not excl.enabled:
-                    continue
-                if (excl.t_min <= timestamp <= excl.t_max):
-                    mask = (all_f_probe >= excl.low) & (all_f_probe <= excl.high) & (all_f_probe != 0)
-                    all_f_probe = all_f_probe[~mask]
-                    all_beat_time = all_beat_time[~mask]
-
-            agg_data.f_probe = all_f_probe
-            agg_data.beat_time = all_beat_time
+        """Calculate backgrounds for all the bands of the shot."""
+        for b in self.used_bands:
+            self.compute_background(b.name, b.side)
 
     # --- Profile ---
+
+    def _limiter(self, side, time):
+        """Initialization position at `time`, as rpspy.full_profile_reconstruction asks for it."""
+        if self.get_init is not None:
+            return self.get_init(side, time)
+        return self.inner_limiter if side == 'HFS' else self.outer_limiter
+
+    def _invert_current(self):
+        """Merge the group delay of the detectors of the shot and invert it, as the reconstruction does."""
+        t = self._current_time()
+        bands = {
+            side: [
+                (self.beat_frequencies[side][band].f_probe, self.beat_frequencies[side][band].y_beat_time[None, :])
+                for band in self.bands_on_side(side)
+            ] for side in SIDES
+        }
+        exclusions = {
+            side: [e.to_rpspy() for e in self.frequency_exclusions[side] if e.enabled] for side in SIDES
+        }
+        return rpspy.reconstruct_profiles(
+            t, bands['HFS'], bands['LFS'], exclusions,
+            inner_limiter=self._limiter('HFS', t), outer_limiter=self._limiter('LFS', t),
+        )
+
+    def compute_aggregated_delays(self, timestamp):
+        """Build aggregated delay arrays for HFS and LFS: the points the profile is built from."""
+        profiles = self._invert_current()
+        for agg_data, fp, gd in [
+            (self.aggregated_hfs, profiles.fp_hfs, profiles.gd_hfs[0]),
+            (self.aggregated_lfs, profiles.fp_lfs, profiles.gd_lfs[0]),
+        ]:
+            valid = ~np.isnan(gd)
+            agg_data.f_probe = fp[valid]
+            agg_data.beat_time = gd[valid]
 
     def compute_profile(self, coordinate_mode, timestamp):
         """Compute density profile.
 
+        The profile is what the reconstruction produces for this instant, before the density
+        cutoff: the points above the cutoff are returned too so they can be shown differently.
+
         Returns:
             tuple: (r_HFS, ne_HFS, r_LFS, ne_LFS)
         """
-        # If frequency exclusions leave fewer than 2 points (e.g. only the zero-frequency
-        # initialization point), no profile can be inverted: return empty arrays for that side.
+        profiles = self._invert_current()
 
-        # HFS
-        if len(self.aggregated_hfs.f_probe) < 2:
-            r_HFS, ne_HFS = np.array([]), np.array([])
-        else:
-            gd_hfs_x = np.linspace(
-                self.aggregated_hfs.f_probe[0], self.aggregated_hfs.f_probe[-1],
-                PROFILE_INVERSION_RESOLUTION,
-            )
-            gd_hfs_y = np.interp(gd_hfs_x, self.aggregated_hfs.f_probe, self.aggregated_hfs.beat_time)
-            r_HFS = rpspy.profile_inversion(
-                gd_hfs_x,
-                np.clip(gd_hfs_y - gd_hfs_y[0], a_min=-np.inf, a_max=np.inf),
-                pwld_batch=True,
-            )
-            r_HFS = r_HFS + self.inner_limiter
-            ne_HFS = rpspy.f_to_ne(gd_hfs_x)
+        # Same discard of noisy HFS profiles as in the reconstruction
+        rpspy.apply_qhfs_noise_filter(
+            self.shot, self.file_path, profiles.times, profiles.f_hfs, profiles.r_hfs, profiles.gds_hfs,
+        )
+
+        out = []
+        # Each side has its own density axis
+        for r, ne, side in ((profiles.r_hfs[0], profiles.ne_hfs, 'HFS'), (profiles.r_lfs[0], profiles.ne_lfs, 'LFS')):
+            valid = np.isfinite(r)
+            r, ne = r[valid], ne[valid]
             if coordinate_mode == 'rho-poloidal':
-                r_HFS = r_to_rho(timestamp, r_HFS, self.shot, 'HFS')
+                r = r_to_rho(timestamp, r, self.shot, side)
+            out += [r, ne]
 
-        # LFS
-        if len(self.aggregated_lfs.f_probe) < 2:
-            r_LFS, ne_LFS = np.array([]), np.array([])
-        else:
-            gd_lfs_x = np.linspace(
-                self.aggregated_lfs.f_probe[0], self.aggregated_lfs.f_probe[-1],
-                PROFILE_INVERSION_RESOLUTION,
-            )
-            gd_lfs_y = np.interp(gd_lfs_x, self.aggregated_lfs.f_probe, self.aggregated_lfs.beat_time)
-            r_LFS = rpspy.profile_inversion(
-                gd_lfs_x,
-                np.clip(gd_lfs_y - gd_lfs_y[0], a_min=-np.inf, a_max=np.inf),
-                pwld_batch=True,
-            )
-            r_LFS = -r_LFS + self.outer_limiter
-            ne_LFS = rpspy.f_to_ne(gd_lfs_x)
-            if coordinate_mode == 'rho-poloidal':
-                r_LFS = r_to_rho(timestamp, r_LFS, self.shot, 'LFS')
-
-        return r_HFS, ne_HFS, r_LFS, ne_LFS
+        return tuple(out)
 
     # --- Display data (for current spectrogram view) ---
 
     def compute_current_display(self):
         """Compute dispersion and beat frequency for the current detector view."""
         d = self.detector
-        fft = self.current_fft
+        band_data = self.current_band
         sp = self.spect_params[d.side][d.band]
 
-        # Apply background subtraction (coherent methods were already applied in compute_spectrogram)
-        if sp.subtracts_spectrogram_background:
-            Sxx = self.background_subtract(np.array(fft.unfiltered_Sxx), d.band, d.side)
-        else:
-            Sxx = np.array(fft.unfiltered_Sxx)
-        self.current_fft.Sxx = Sxx
+        spectrogram = self._spectrogram_for_group_delay(band_data, d.band, d.side)
+        tau, beat_frequency = self.compute_group_delay(band_data, d.band, d.side, spectrogram, copy=True)
 
-        y_dis = self.compute_dispersion(d.band, d.side, fft.f_probe, fft.t, sp.subtract_dispersion)
-        y_beatf = self.compute_beatf(d.band, d.side, np.array(Sxx), y_dis, fft.f_beat, fft.fs, fft.f_probe)
+        # What is drawn: where the background is larger than the signal, show the lowest signal
+        # instead, so that a logarithmic scale can be drawn. Not used to find the group delay.
+        shown = spectrogram[0]
+        if sp.subtracts_spectrogram_background:
+            shown = np.clip(shown, a_min=np.min(band_data.burst_spectrogram), a_max=np.inf)
+        self.current_fft.Sxx = shown
 
         self.current_display = CurrentDisplayData(
-            y_beatf=y_beatf,
-            y_dis=y_dis,
-            df_dt=(fft.f[-1] - fft.f[0]) / ((len(fft.f) - 1) * (1 / fft.fs)),
+            y_beatf=beat_frequency[0],
+            y_dis=band_data.dispersion,
+            y_beat_time=tau[0],
+            df_dt=band_data.sweep_rate,
         )
+
+    # --- Reconstruction time grid ---
+
+    def reconstruction_sweeps(self):
+        """Sweeps at which a reconstruction with the current settings is computed."""
+        _, central_sweeps, _ = rpspy.burst_mode_handler(
+            self.time_stamps, self.reconstruction_start_time, self.reconstruction_end_time,
+            self.reconstruction_time_step, self.detector.burst_size,
+        )
+        return central_sweeps
+
+    def snap_to_reconstruction_grid(self, sweep, previous):
+        """Sweep of the reconstruction grid to show when the user moves to `sweep`.
+
+        A small move (less than the spacing of the grid) goes to the next grid sweep in the
+        direction of the move, so that scrolling one sweep at a time steps through the grid
+        instead of sticking to the sweep it started from. A larger move goes to the nearest
+        grid sweep.
+
+        Args:
+            sweep: Sweep the user asked for.
+            previous: Sweep that was shown before.
+        """
+        grid = np.asarray(self.reconstruction_sweeps())
+        if sweep in grid:
+            return int(sweep)
+
+        spacing = np.max(np.diff(grid)) if len(grid) > 1 else np.inf
+        if 0 < abs(sweep - previous) < spacing:
+            if sweep > previous:
+                above = grid[grid > sweep]
+                if len(above):
+                    return int(above[0])
+            else:
+                below = grid[grid < sweep]
+                if len(below):
+                    return int(below[-1])
+        return int(grid[np.argmin(np.abs(grid - sweep))])
 
     # --- Config serialization ---
 

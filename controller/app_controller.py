@@ -6,11 +6,11 @@ import numpy as np
 import aug_sfutils as sf
 from scipy.interpolate import interp1d
 from PyQt5.QtWidgets import QApplication, QFileDialog
-from PyQt5.QtCore import QObject, QTimer
+from PyQt5.QtCore import Qt, QObject, QTimer
 
 from constants import (
     BANDS, SIDES, MIN_NPERSEG, MAX_NFFT,
-    DECIMALS_EXCLUSIONS, FREQUENCY_EXCLUSIONS_MAX_N, SPECTROGRAM_MASKS_MAX_N,
+    DECIMALS_EXCLUSIONS, SPECTROGRAM_MASKS_MAX_N,
     DEFAULT_PREFIX_HDF5, DEFAULT_POSTFIX_HDF5, DEFAULT_FOLDER_HDF5,
     DEFAULT_PREFIX_CONFIG, DEFAULT_POSTFIX_CONFIG, DEFAULT_FOLDER_CONFIG,
     FP_MIN, FP_MAX
@@ -18,11 +18,12 @@ from constants import (
 from model.shot_model import ShotModel
 from model.state import ReconstructionInput, FrequencyExclusion, SpectrogramMask
 from view.main_window import MainWindowView
+from view.band_selection_dialog import BandSelectionDialog
 from view.reconstruction_window import ReconstructionWindow
 from view.parameter_panels import ParameterPanels
 from view.plot_renderers import PlotRenderer
-from utils.helpers import round_to_nearest
-from utils.ui_helpers import show_warning
+from utils.helpers import round_to_nearest, get_shot_from_path, get_path_from_shot
+from utils.ui_helpers import show_warning, loading_indicator
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +80,10 @@ class AppController(QObject):
         # File/shot
         self._h_shot_open = lambda: self._on_shot_changed('open')
         self._h_shot_number = lambda: self._on_shot_changed('shot')
+        self._h_linearization_shot = lambda: self._on_shot_changed('linearization')
         p.file.child('Open').sigValueChanged.connect(self._h_shot_open)
         p.file.child('Shot').sigValueChanged.connect(self._h_shot_number)
+        p.file.child('Linearization').sigValueChanged.connect(self._h_linearization_shot)
 
         # Initialization
         self._h_init_type = lambda: self._on_init_changed('type')
@@ -154,6 +157,7 @@ class AppController(QObject):
         p.reconstruct.child('End Time').sigValueChanged.connect(self._h_recon_end)
         p.reconstruct.child('Time Step').sigValueChanged.connect(self._h_recon_step)
         p.reconstruct.child('Reconstruct Shot').sigActivated.connect(self._on_request_reconstruct)
+        p.reconstruct.child('Snap to reconstruction grid').sigValueChanged.connect(self._on_snap_changed)
         p.reconstruct.child('Apply Custom Density Cutoff').sigValueChanged.connect(self._on_cutoff_changed)
         p.reconstruct.child('Density Cutoff File').sigValueChanged.connect(self._on_cutoff_changed)
         p.reconstruct.child('Density Cutoff Value').sigValueChanged.connect(self._on_cutoff_changed)
@@ -259,31 +263,97 @@ class AppController(QObject):
 
     # --- Shot loading ---
 
-    def _on_shot_changed(self, source):
-        """Handles shot/file load."""
+    def _select_and_load(self, source, loading):
+        """Inspect the shot, let the user choose its bands, and load it into the model.
+
+        `source` is what the user changed: the folder ('open'), the shot number ('shot') or the shot whose
+        linearization tables are used ('linearization'). The shot is inspected first (the bands that it has,
+        and the entries of each in the linearization tables) and the user chooses the bands to use.
+
+        Returns True if the shot was loaded. Otherwise nothing changed in the model, and the File panel says
+        which shot is loaded.
+        """
         p = self.panels
         m = self.model
 
-        if source == 'open':
-            file_path = p.file.child('Open').value()
-            try:
-                m.load_shot_from_path(file_path)
-                p.file.child('Shot').setValue(m.shot, blockSignal=self._h_shot_number)
-            except (ValueError, FileNotFoundError):
-                show_warning()
-                return
-            finally:
-                p.file.child('Open').setValue(m.file_path, blockSignal=self._h_shot_open)
+        try:
+            if source == 'open':
+                file_path = p.file.child('Open').value()
+                inspection = m.inspect_shot(get_shot_from_path(file_path), file_path)
+            elif source == 'shot':
+                shot = p.file.child('Shot').value()
+                inspection = m.inspect_shot(shot, get_path_from_shot(shot))
+            else:  # 'linearization': the shot that is open, with the tables of another
+                if not m.file_path:      # no shot is open yet: there is nothing to use the tables for
+                    self._show_loaded_shot_in_file_panel()
+                    return False
+                inspection = m.inspect_shot(m.shot, m.file_path, p.file.child('Linearization').value())
+        except (ValueError, FileNotFoundError):
+            loading.hide()
+            show_warning()
+            self._show_loaded_shot_in_file_panel()
+            return False
 
-        elif source == 'shot':
-            shot = p.file.child('Shot').value()
-            try:
-                m.load_shot_from_number(shot)
-                p.file.child('Open').setValue(m.file_path, blockSignal=self._h_shot_open)
-            except FileNotFoundError:
-                show_warning()
-                p.file.child('Shot').setValue(m.shot, blockSignal=self._h_shot_number)
-                return
+        # Tell the user what the shot has and let them choose the bands
+        loading.hide()
+        choice = self._choose_bands(inspection)
+        if choice is None:
+            self._show_loaded_shot_in_file_panel()
+            return False
+        inspection, selected = choice
+        loading.show()
+
+        try:
+            m.load_shot(inspection, selected)
+        except ValueError:
+            loading.hide()
+            show_warning()
+            self._show_loaded_shot_in_file_panel()
+            return False
+        self._show_loaded_shot_in_file_panel()
+        return True
+
+    def _show_loaded_shot_in_file_panel(self):
+        """Make the File panel say which shot is loaded, and with which linearization tables."""
+        m = self.model
+        p = self.panels
+        p.file.child('Open').setValue(m.file_path, blockSignal=self._h_shot_open)
+        p.file.child('Shot').setValue(m.shot, blockSignal=self._h_shot_number)
+        p.file.child('Linearization').setValue(m.linearization_reference_shot, blockSignal=self._h_linearization_shot)
+
+    def _choose_bands(self, inspection):
+        """Show what the shot has and ask which bands to use.
+
+        Returns (inspection, selected bands) or None if the user cancelled. The inspection is the one shown last,
+        which is another if the user checked the linearization tables of another shot.
+        """
+        m = self.model
+        dialog = BandSelectionDialog(
+            inspection,
+            lambda linearization_shot: m.inspect_shot(inspection.shot, inspection.file_path, linearization_shot),
+            self.view,
+        )
+        QApplication.restoreOverrideCursor()      # the busy cursor does not belong over a dialog
+        try:
+            accepted = dialog.exec()
+        finally:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+        if not accepted:
+            return None
+        return dialog.inspection(), dialog.selection()
+
+    def _on_shot_changed(self, source):
+        """Handles shot/file load, telling the user that it is in progress."""
+        with loading_indicator(self.view, "Opening shot...") as loading:
+            self._load_shot(source, loading)
+
+    def _load_shot(self, source, loading):
+        """Load the shot and show it. `loading` is the busy message to keep up to date."""
+        p = self.panels
+        m = self.model
+
+        if not self._select_and_load(source, loading):
+            return
 
         # Show all parameters
         self.view.show_post_load_params(self.panels)
@@ -292,15 +362,22 @@ class AppController(QObject):
         #p.reconstruct.child('Apply Custom Density Cutoff').setOpts(readonly=True)
         #p.reconstruct.child('Apply Custom Density Cutoff').setOpts(visible=False)
 
+        # Offer only the bands that this shot has
+        self._update_detector_choices()
+
         # Sync detector
         self._sync_detector_from_panels()
         d = m.detector
 
         # Post-load init
+        loading.setLabelText("Reading the whole shot and computing backgrounds...")
+        QApplication.processEvents()
         m.post_load_init()
         m.initialize_limiters(d.side, p.sweep.child('Timestamp').value(), define_init_funcs=True)
 
         # Full recompute + draw
+        loading.setLabelText("Computing spectrograms and profiles...")
+        QApplication.processEvents()
         self._recompute_and_draw_all()
         self._on_cutoff_changed() #this is just to read the density values, it redraws the profile at the end of the function anyway
         # Set parameter limits
@@ -322,6 +399,8 @@ class AppController(QObject):
 
         default_cfg_name = f"{DEFAULT_PREFIX_CONFIG}{self.model.shot}{DEFAULT_POSTFIX_CONFIG}"
         p.config.child('Save').setOpts(selectFile=default_cfg_name)
+
+        self._update_reconstruction_grid_status()
 
     # --- Initialization ---
 
@@ -362,9 +441,39 @@ class AppController(QObject):
 
     # --- Detector ---
 
+    def _update_detector_choices(self):
+        """Offer in the Band and Side lists only what the loaded shot has.
+
+        The bands on offer are those of the selected side (W, for example, is only on the LFS).
+        The current choice is kept if the shot has it, otherwise the first one available is chosen.
+        Does not notify: the caller goes on to read the detector from the panels.
+        """
+        m = self.model
+        side_param = self.panels.detector.child('Side')
+        band_param = self.panels.detector.child('Band')
+
+        sides = m.used_sides
+        side = side_param.value() if side_param.value() in sides else sides[0]
+        bands = m.bands_on_side(side)
+        band = band_param.value() if band_param.value() in bands else bands[0]
+
+        # Changing the limits of a list can change its value, which would run the detector handlers
+        side_param.sigValueChanged.disconnect(self._h_det_side)
+        band_param.sigValueChanged.disconnect(self._h_det_band)
+        try:
+            side_param.setLimits(sides)
+            side_param.setValue(side)
+            band_param.setLimits(bands)
+            band_param.setValue(band)
+        finally:
+            side_param.sigValueChanged.connect(self._h_det_side)
+            band_param.sigValueChanged.connect(self._h_det_band)
+
     def _on_detector_changed(self, source):
         """Band/side change."""
         p = self.panels
+        if source == 'side':
+            self._update_detector_choices()  # The new side may not have the band that was selected
         self._sync_detector_from_panels()
         self._sync_params_to_panels()
 
@@ -379,37 +488,71 @@ class AppController(QObject):
         Syncs the three sweep widgets (slider, number, timestamp) immediately so
         the UI tracks the input, then debounces the expensive recompute so that
         dragging the slider doesn't queue one full pipeline per integer step.
+
+        With "Snap to reconstruction grid" on, the sweep moves to the grid of the reconstruction.
         """
         p = self.panels
         m = self.model
         ts = m.time_stamps
+        previous = m.detector.sweep
 
         if source == 'slider':
-            value = p.sweep.child('Sweep').value()
-            m.detector.sweep = value
-            timestamp = ts[value]
-            p.sweep.child('Sweep nº').setValue(value, blockSignal=self._h_sweep_number)
-            p.sweep.child('Timestamp').setValue(timestamp, blockSignal=self._h_sweep_timestamp)
-
+            sweep = int(p.sweep.child('Sweep').value())
         elif source == 'number':
-            value = int(p.sweep.child('Sweep nº').value())
-            m.detector.sweep = value
-            timestamp = ts[value]
-            p.sweep.child('Sweep nº').setValue(value, blockSignal=self._h_sweep_number)
-            p.sweep.child('Sweep').setValue(value, blockSignal=self._h_sweep_slider)
-            p.sweep.child('Timestamp').setValue(timestamp, blockSignal=self._h_sweep_timestamp)
-
+            sweep = int(p.sweep.child('Sweep nº').value())
         elif source == 'timestamp':
-            value = p.sweep.child('Timestamp').value()
-            timestamp = round_to_nearest(value, ts)
-            index = np.where(ts == timestamp)
-            m.detector.sweep = index[0][0]
-            p.sweep.child('Timestamp').setValue(timestamp, blockSignal=self._h_sweep_timestamp)
-            p.sweep.child('Sweep').setValue(index[0][0], blockSignal=self._h_sweep_slider)
-            p.sweep.child('Sweep nº').setValue(index[0][0], blockSignal=self._h_sweep_number)
+            timestamp = round_to_nearest(p.sweep.child('Timestamp').value(), ts)
+            sweep = int(np.where(ts == timestamp)[0][0])
+
+        if p.reconstruct.child('Snap to reconstruction grid').value():
+            sweep = self._snap_sweep(sweep, previous)
+
+        self._set_sweep(sweep)
 
         # Coalesce rapid changes: the heavy pipeline runs once the position settles.
         self._sweep_timer.start(self._SWEEP_DEBOUNCE_MS)
+
+    def _set_sweep(self, sweep):
+        """Make `sweep` the sweep being shown in the model and in the three sweep widgets."""
+        p = self.panels
+        self.model.detector.sweep = sweep
+        p.sweep.child('Sweep').setValue(sweep, blockSignal=self._h_sweep_slider)
+        p.sweep.child('Sweep nº').setValue(sweep, blockSignal=self._h_sweep_number)
+        p.sweep.child('Timestamp').setValue(self.model.time_stamps[sweep], blockSignal=self._h_sweep_timestamp)
+
+    def _snap_to_new_grid(self):
+        """The reconstruction grid changed: with snapping on, move the sweep onto the new grid.
+
+        Returns True if the sweep moved, in which case the sweep pipeline is scheduled.
+        """
+        m = self.model
+        if m.time_stamps is None or not m.shot:
+            return False
+        if not self.panels.reconstruct.child('Snap to reconstruction grid').value():
+            return False
+
+        sweep = self._snap_sweep(m.detector.sweep, m.detector.sweep)
+        if sweep == m.detector.sweep:
+            return False
+        self._set_sweep(sweep)
+        self._sweep_timer.start(self._SWEEP_DEBOUNCE_MS)
+        return True
+
+    def _snap_sweep(self, sweep, previous):
+        """`sweep` moved onto the reconstruction grid, within the limits of the sweep slider."""
+        try:
+            snapped = self.model.snap_to_reconstruction_grid(sweep, previous)
+        except Exception:
+            return sweep  # invalid time range: nothing to snap to
+        low, high = self.panels.sweep.child('Sweep').opts.get('limits', (snapped, snapped))
+        return int(np.clip(snapped, low, high))
+
+    def _on_snap_changed(self):
+        """Turning the snap on moves the sweep being shown onto the grid right away."""
+        if self.model.time_stamps is None or not self.model.shot:
+            return
+        if self.panels.reconstruct.child('Snap to reconstruction grid').value():
+            self._on_sweep_changed('number')
 
     def _do_sweep_recompute(self):
         """Run the expensive sweep pipeline for the current detector.sweep.
@@ -420,11 +563,6 @@ class AppController(QObject):
 
         p = self.panels
         m = self.model
-
-        # Pre-warm linearization cache for all 4 bands in parallel.
-        # Each cache miss costs ~80ms; 4 sequential = ~320ms, parallel = ~80ms.
-        m.prewarm_linearization_cache(m.detector.sweep)
-        t1b = time.perf_counter()
 
         m.initialize_limiters(m.detector.side, p.sweep.child('Timestamp').value())
         t2 = time.perf_counter()
@@ -446,12 +584,14 @@ class AppController(QObject):
             t7 = time.perf_counter()
 
             logger.info(
-                "SWEEP TIMING: prewarm=%.1fms init=%.1fms sweep=%.1fms fft+display=%.1fms "
+                "SWEEP TIMING: init=%.1fms sweep=%.1fms fft+display=%.1fms "
                 "all_beatf=%.1fms group_delays=%.1fms profile=%.1fms TOTAL=%.1fms",
-                (t1b - t1) * 1000, (t2 - t1b) * 1000, (t3 - t2) * 1000, (t4 - t3) * 1000,
+                (t2 - t1) * 1000, (t3 - t2) * 1000, (t4 - t3) * 1000,
                 (t5 - t4) * 1000, (t6 - t5) * 1000, (t7 - t6) * 1000,
                 (t7 - t1) * 1000,
             )
+
+            self._update_reconstruction_grid_status()
 
     # --- FFT parameters ---
 
@@ -501,6 +641,9 @@ class AppController(QObject):
             
             #update big step of slider to be the new burst size
             list(p.sweep.child('Sweep').items)[0].slider.setPageStep(value)
+
+            # The grid depends on the burst size: the sweep that is shown must be on the new one
+            self._snap_to_new_grid()
 
         elif source == 'subtract_background':
             sp.subtract_background = p.fft.child('Subtract background').value()
@@ -587,9 +730,7 @@ class AppController(QObject):
                 self._draw_spectrogram()
                 m.compute_one_beatf(d.band, d.side)
             elif source in ('burst_size', 'background_burst_size', 'background_sweep', 'fix_background_parameters'):
-                for side in SIDES:
-                    for band in BANDS:
-                        m.compute_background(band, side)
+                m.compute_all_backgrounds()
                 self._recompute_fft_and_display()
                 m.compute_all_beatf()
             else:
@@ -599,6 +740,9 @@ class AppController(QObject):
 
             self._draw_group_delays()
             self._draw_profile()
+
+            if source == 'burst_size':
+                self._update_reconstruction_grid_status()
 
     # --- Frequency exclusions (1D, dropped from the merged profile) ---
 
@@ -612,40 +756,38 @@ class AppController(QObject):
 
         show_time_range = p.fft.child('Allow time dependant frequency exclusions').value()
 
-        # Don't allow more than N exclusions for shotfile compatibility
-        if pos < FREQUENCY_EXCLUSIONS_MAX_N:
-            p.fft.child('Exclude frequencies').addChild({
-                'name': f'{pos + 1}', 'type': 'group', 'children': [
-                    {'name': 'Enabled', 'type': 'bool', 'value': True},
-                    {'name': 'from', 'type': 'float', 'value': FP_MIN, 'suffix': 'Hz', 'siPrefix': True, 'decimals': DECIMALS_EXCLUSIONS, 'limits': (FP_MIN, FP_MAX)},
-                    {'name': 'to', 'type': 'float', 'value': FP_MIN, 'suffix': 'Hz', 'siPrefix': True, 'decimals': DECIMALS_EXCLUSIONS, 'limits': (FP_MIN, FP_MAX)},
-                    {'name': 'tmin', 'type': 'float', 'value': 0, 'suffix': 's', 'siPrefix': True, 'decimals': DECIMALS_EXCLUSIONS, 'visible': show_time_range},
-                    {'name': 'tmax', 'type': 'float', 'value': 10.0, 'suffix': 's', 'siPrefix': True, 'decimals': DECIMALS_EXCLUSIONS, 'visible': show_time_range},
-                    {'name': 'Remove', 'type': 'action'},
-                ]
-            })
+        p.fft.child('Exclude frequencies').addChild({
+            'name': f'{pos + 1}', 'type': 'group', 'children': [
+                {'name': 'Enabled', 'type': 'bool', 'value': True},
+                {'name': 'from', 'type': 'float', 'value': FP_MIN, 'suffix': 'Hz', 'siPrefix': True, 'decimals': DECIMALS_EXCLUSIONS, 'limits': (FP_MIN, FP_MAX)},
+                {'name': 'to', 'type': 'float', 'value': FP_MIN, 'suffix': 'Hz', 'siPrefix': True, 'decimals': DECIMALS_EXCLUSIONS, 'limits': (FP_MIN, FP_MAX)},
+                {'name': 'tmin', 'type': 'float', 'value': 0, 'suffix': 's', 'siPrefix': True, 'decimals': DECIMALS_EXCLUSIONS, 'visible': show_time_range},
+                {'name': 'tmax', 'type': 'float', 'value': 10.0, 'suffix': 's', 'siPrefix': True, 'decimals': DECIMALS_EXCLUSIONS, 'visible': show_time_range},
+                {'name': 'Remove', 'type': 'action'},
+            ]
+        })
 
-            child = p.fft.child('Exclude frequencies').child(f'{pos + 1}')
-            child.child('Enabled').sigValueChanged.connect(self._on_frequency_exclusion_changed)
-            child.child('from').sigValueChanged.connect(self._on_frequency_exclusion_changed)
-            child.child('to').sigValueChanged.connect(self._on_frequency_exclusion_changed)
-            child.child('tmin').sigValueChanged.connect(self._on_frequency_exclusion_changed)
-            child.child('tmax').sigValueChanged.connect(self._on_frequency_exclusion_changed)
-            child.child('Remove').sigActivated.connect(self._on_remove_frequency_exclusion)
+        child = p.fft.child('Exclude frequencies').child(f'{pos + 1}')
+        child.child('Enabled').sigValueChanged.connect(self._on_frequency_exclusion_changed)
+        child.child('from').sigValueChanged.connect(self._on_frequency_exclusion_changed)
+        child.child('to').sigValueChanged.connect(self._on_frequency_exclusion_changed)
+        child.child('tmin').sigValueChanged.connect(self._on_frequency_exclusion_changed)
+        child.child('tmax').sigValueChanged.connect(self._on_frequency_exclusion_changed)
+        child.child('Remove').sigActivated.connect(self._on_remove_frequency_exclusion)
 
-            if not self._suppress_model_sync:
-                m.frequency_exclusions[d.side].append(FrequencyExclusion(
-                    child.child('from').value(),
-                    child.child('to').value(),
-                    child.child('tmin').value(),
-                    child.child('tmax').value(),
-                    child.child('Enabled').value()
-                ))
-                # Trigger updates. Skipped while syncing panels (side switch, config load):
-                # the UI is only partly filled then, and the callers redraw afterwards.
-                self._draw_spectrogram()
-                self._draw_group_delays()
-                self._draw_profile()
+        if not self._suppress_model_sync:
+            m.frequency_exclusions[d.side].append(FrequencyExclusion(
+                child.child('from').value(),
+                child.child('to').value(),
+                child.child('tmin').value(),
+                child.child('tmax').value(),
+                child.child('Enabled').value()
+            ))
+            # Trigger updates. Skipped while syncing panels (side switch, config load):
+            # the UI is only partly filled then, and the callers redraw afterwards.
+            self._draw_spectrogram()
+            self._draw_group_delays()
+            self._draw_profile()
 
     def _on_remove_frequency_exclusion(self):
         """Remove a frequency exclusion range."""
@@ -870,6 +1012,33 @@ class AppController(QObject):
         m.reconstruction_start_time = p.reconstruct.child('Start Time').value()
         m.reconstruction_end_time = p.reconstruct.child('End Time').value()
         m.reconstruction_time_step = p.reconstruct.child('Time Step').value()
+        self._snap_to_new_grid()
+        self._update_reconstruction_grid_status()
+
+    def _update_reconstruction_grid_status(self):
+        """Say whether the sweep being looked at is one of the instants the reconstruction computes.
+
+        A reconstruction only computes the instants of its own time grid. At any other sweep
+        the preview shows what the reconstruction would compute if it had an instant there,
+        which is the same method but not an instant of its output.
+        """
+        m = self.model
+        status = self.panels.reconstruct.child('Current sweep in reconstruction')
+        if m.time_stamps is None or not m.shot:
+            return
+
+        try:
+            grid = m.reconstruction_sweeps()
+        except Exception:
+            status.setValue('invalid time range')
+            return
+
+        sweep = m.detector.sweep
+        if sweep in grid:
+            status.setValue('yes')
+        else:
+            nearest = int(grid[np.argmin(np.abs(grid - sweep))])
+            status.setValue(f'no (nearest: sweep {nearest}, {m.time_stamps[nearest]:.6f} s)')
 
     def _on_cutoff_changed(self):
         """Toggle density cutoff visibility."""
@@ -908,18 +1077,18 @@ class AppController(QObject):
             try:
                 print(f"Loading density cutoff from file: {path}")
                 data = np.atleast_2d(np.load(path))
-                self.model.density_cutoff_times = data[:, 0]
-                self.model.density_cutoff_values = data[:, 1]
+                self.density_cutoff_times = data[:, 0]
+                self.density_cutoff_values = data[:, 1]
             except Exception as e:
                 logger.error("Failed to load density cutoff from file: %s", e)
-                self.model.density_cutoff_times = None
-                self.model.density_cutoff_values = None
+                self.density_cutoff_times = None
+                self.density_cutoff_values = None
         elif value == 'None':
             self.panels.reconstruct.child('Density Cutoff Multiplier').setOpts(visible=False)
             self.panels.reconstruct.child('Density Cutoff Value').setOpts(visible=False)
             self.panels.reconstruct.child('Density Cutoff File').setOpts(visible=False)
-            self.model.density_cutoff_times = None
-            self.model.density_cutoff_values = None
+            self.density_cutoff_times = None
+            self.density_cutoff_values = None
         self._draw_profile()
 
     # --- Reconstruction ---
@@ -952,13 +1121,14 @@ class AppController(QObject):
             filters=m.filters,
             frequency_exclusions=m.frequency_exclusions,
             spectrogram_masks=m.spectrogram_masks,
+            used_bands=list(m.used_bands),
+            linearization_shot=m.linearization_reference_shot,
             burst_size=m.detector.burst_size,
             start_time=p.reconstruct.child('Start Time').value(),
             end_time=p.reconstruct.child('End Time').value(),
             time_step=p.reconstruct.child('Time Step').value(),
             density_cutoff_times=self.density_cutoff_times,
             density_cutoff_values=self.density_cutoff_values,
-            custom_density_cutoff=self.model.custom_density_cutoff,
             write_private_shotfile=p.reconstruct.child('Reconstruction Output').child('Private Shotfile').value(),
             write_public_shotfile=p.reconstruct.child('Reconstruction Output').child('Public Shotfile').value(),
             write_hdf5=write_hdf5,

@@ -1,6 +1,7 @@
 from pyqtgraph.parametertree import Parameter
 import getpass
 from constants import (
+    BANDS, SIDES,
     DEFAULT_NPERSEG, DEFAULT_NOVERLAP, DEFAULT_NFFT, DEFAULT_BURST_SIZE, DEFAULT_POSTFIX_CONFIG,
     BACKGROUND_METHODS, DEFAULT_BACKGROUND_METHOD, DEFAULT_BACKGROUND_WINDOW, DEFAULT_BACKGROUND_SVD_COMPONENTS,
     MAX_BURST_SIZE,
@@ -20,6 +21,9 @@ class ParameterPanels:
         self.file = Parameter.create(name='File', type='group', children=[
             {'name': 'Open', 'type': 'file', 'value': None, 'fileMode': 'Directory'},
             {'name': 'Shot', 'type': 'int'},
+            # The shot whose linearization tables are used. It is the shot itself unless its tables lack entries
+            # for a band and the tables of another shot are used instead.
+            {'name': 'Linearization', 'type': 'int'},
         ])
         self.file.child('Open').setValue('')
 
@@ -38,8 +42,9 @@ class ParameterPanels:
         self.config.child('Load').setValue('')
 
         self.detector = Parameter.create(name='Detector', type='group', visible=False, children=[
-            {'name': 'Band', 'type': 'list', 'limits': ['K', 'Ka', 'Q', 'V']},
-            {'name': 'Side', 'type': 'list', 'limits': ['HFS', 'LFS']},
+            # Everything the diagnostic can have, until a shot is loaded and the lists are narrowed to its bands
+            {'name': 'Band', 'type': 'list', 'limits': list(BANDS)},
+            {'name': 'Side', 'type': 'list', 'limits': list(SIDES)},
         ])
 
         self.sweep = Parameter.create(name='Sweep', type='group', visible=False, children=[
@@ -84,6 +89,8 @@ class ParameterPanels:
             {'name': 'Density Cutoff Value', 'type': 'float', 'value': DEFAULT_DENSITY_CUTOFF, 'delay': 0},
             {'name': 'Density Cutoff Multiplier', 'type': 'float', 'value': DEFAULT_CUSTOM_DENSITY_CUTOFF_MULTIPLIER, 'delay': 0},
             {'name': 'Density Cutoff File', 'type': 'file', 'value': None, 'fileMode': 'AnyFile', 'acceptMode': 'AcceptOpen', 'nameFilter': 'Numpy Files (*.npy)', 'visible': False, 'delay': 0},
+            {'name': 'Current sweep in reconstruction', 'type': 'str', 'value': '', 'readonly': True},
+            {'name': 'Snap to reconstruction grid', 'type': 'bool', 'value': False, 'delay': 0},
             {'name': 'Reconstruct Shot', 'type': 'action'},
             {'name': 'Reconstruction Output', 'title': 'Reconstruction Output', 'type': 'group', 'children': [
                 {'name': 'Private Shotfile', 'type': 'bool', 'value': False, 'delay': 0},

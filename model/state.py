@@ -72,6 +72,10 @@ class FilterRange:
     def to_config_list(self):
         return [self.low, self.high]
 
+    def to_rpspy(self):
+        """The [low, high] pair rpspy expects."""
+        return [self.low, self.high]
+
     @classmethod
     def from_config_list(cls, lst):
         return cls(low=lst[0], high=lst[1])
@@ -92,6 +96,10 @@ class FrequencyExclusion:
     enabled: bool = True
 
     def to_config_list(self):
+        return [self.low, self.high, self.t_min, self.t_max]
+
+    def to_rpspy(self):
+        """The [low, high, t_min, t_max] list rpspy expects."""
         return [self.low, self.high, self.t_min, self.t_max]
 
     @classmethod
@@ -134,6 +142,14 @@ class SpectrogramMask:
             self.f_prob_min, self.f_prob_max,
             self.f_beat_min, self.f_beat_max,
             self.enabled,
+        ]
+
+    def to_rpspy(self):
+        """The flat box rpspy expects: [t_min, t_max, f_prob_min, f_prob_max, f_beat_min, f_beat_max]."""
+        return [
+            self.t_min, self.t_max,
+            self.f_prob_min, self.f_prob_max,
+            self.f_beat_min, self.f_beat_max,
         ]
 
     @classmethod
@@ -191,6 +207,7 @@ class CurrentFFTData:
 class CurrentDisplayData:
     y_beatf: Optional[np.ndarray] = field(default=None, repr=False)
     y_dis: Optional[np.ndarray] = field(default=None, repr=False)
+    y_beat_time: Optional[np.ndarray] = field(default=None, repr=False)
     df_dt: Optional[float] = None
 
 
@@ -216,6 +233,10 @@ class ReconstructionInput:
     filters: dict = field(default_factory=dict)
     frequency_exclusions: dict = field(default_factory=dict)
     spectrogram_masks: dict = field(default_factory=dict)
+    # Bands to reconstruct, (name, side, dtype) each. None leaves the choice to rpspy.
+    used_bands: Optional[list] = None
+    # The shot whose linearization tables are used. None means the shot itself.
+    linearization_shot: Optional[int] = None
     burst_size: int = DEFAULT_BURST_SIZE
     background_burst_size: int = DEFAULT_BURST_SIZE
     start_time: float = DEFAULT_START_TIME
